@@ -43,6 +43,10 @@ let violationSentForCurrentAlert = false;
 let lastViolationAt = 0;
 let armedByHotkeyAt = 0;
 
+// Позиціонування шапки з таймером через VisualViewport (щоб не "їхала" при виїзді клавіатури)
+const headerFixedStyle = ref({});
+let vvScrollRaf = null;
+
 // Власний стан фокусу (document.hasFocus() на мобільних ненадійний)
 let windowFocused = true;
 // Відстеження розміру вікна (спліт-екран, плаваючі вікна на Android / iPad)
@@ -54,9 +58,8 @@ const viewportMax = {
 };
 
 // Активна взаємодія пальцем (перетягування відповідей тощо).
-// Під час неї мобільні браузери можуть віддавати blur / resize, що не є виходом з тесту.
 const INTERACTION_TAIL_MS = 1500;
-const EDGE_GESTURE_ZONE_PX = 24; // дотики біля країв екрана — це системні жести, їх не рахуємо
+const EDGE_GESTURE_ZONE_PX = 24;
 let pointerDown = false;
 let dragging = false;
 let lastInteractionAt = 0;
@@ -92,6 +95,50 @@ const formattedTime = computed(() => {
   const secs = totalSec % 60;
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 });
+
+function updateHeaderViewportPosition() {
+  if (vvScrollRaf) {
+    cancelAnimationFrame(vvScrollRaf);
+    vvScrollRaf = null;
+  }
+
+  vvScrollRaf = requestAnimationFrame(() => {
+    const vv = window.visualViewport;
+    if (!vv) {
+      headerFixedStyle.value = {
+        top: '0px',
+        left: '0px',
+        right: '0px',
+        width: '100%',
+        transform: 'none'
+      };
+      return;
+    }
+
+    const topPx = Math.max(0, Math.round(vv.offsetTop));
+    const leftPx = Math.max(0, Math.round(vv.offsetLeft));
+    const widthPx = Math.round(vv.width);
+
+    headerFixedStyle.value = {
+      top: `${topPx}px`,
+      left: `${leftPx}px`,
+      right: 'auto',
+      width: `${widthPx}px`,
+      transform: 'translateZ(0)'
+    };
+  });
+}
+
+function handleInputBlurRestoreScroll() {
+  if (!isMobileDevice.value || screen.value !== 'playing') return;
+  setTimeout(() => {
+    if (isTextInputFocused()) return;
+    if (window.scrollY > 0 && window.scrollY < 160) {
+      window.scrollTo({ top: 0, behavior: 'instant' });
+    }
+    updateHeaderViewportPosition();
+  }, 180);
+}
 
 function supportsFullscreen() {
   if (isIosDevice.value) return false;
@@ -161,17 +208,19 @@ function isTextInputFocused() {
   );
 }
 
-// true, якщо вікно помітно менше за звичайне (розділений екран / плаваюче вікно)
 function isViewportShrunk() {
   if (!isMobileDevice.value) return false;
-  if (isTextInputFocused()) return false; // екранна клавіатура теж зменшує висоту
+  if (wasFullscreenDuringPlay && supportsFullscreen()) return false;
+  if (isTextInputFocused()) return false;
   const m = viewportMax[currentOrientation()];
   if (!m.w || !m.h) return false;
   return window.innerWidth < m.w * 0.85 || window.innerHeight < m.h * 0.75;
 }
 
 function handleViewportResize() {
+  updateHeaderViewportPosition();
   if (!isMobileDevice.value) return;
+  if (wasFullscreenDuringPlay && supportsFullscreen()) return;
   clearTimeout(resizeTimeout);
   resizeTimeout = setTimeout(() => {
     if (screen.value !== 'playing' || autoSubmitting) {
@@ -179,7 +228,6 @@ function handleViewportResize() {
       return;
     }
 
-    // Під час перетягування адресний рядок / viewport можуть «стрибати»
     if (isUserInteracting()) {
       scheduleAfterInteraction();
       return;
@@ -194,7 +242,6 @@ function handleViewportResize() {
       return;
     }
 
-    // Розмір повернувся до норми або це згортання адресного рядка
     if (!isTextInputFocused()) captureViewport();
     if (resizeWarningActive && warningVisible.value && windowFocused && !document.hidden) {
       hideWarning();
@@ -331,7 +378,7 @@ function triggerThreeSecondWarning(message, needFullscreen = false) {
 
   if (warningVisible.value) {
     warningText.value = message;
-    showFullscreenBtn.value = canUseFs;
+    showFullscreenBtn.value = showFullscreenBtn.value || canUseFs;
     return;
   }
 
@@ -435,6 +482,7 @@ function handleKeyDown(event) {
 }
 
 function handleFullscreenChange() {
+  updateHeaderViewportPosition();
   if (getFullscreenElement()) {
     wasFullscreenDuringPlay = true;
     if (!document.hidden && document.hasFocus()) {
@@ -460,6 +508,7 @@ function handleVisibilityChange() {
     );
   } else if (!showFullscreenBtn.value || getFullscreenElement()) {
     hideWarning();
+    updateHeaderViewportPosition();
   }
 }
 
@@ -471,7 +520,7 @@ function isUserInteracting() {
   const idle = Date.now() - lastInteractionAt;
   return (
     (pointerDown && idle < 30000) ||
-    (dragging && idle < 8000) || // dragend може не прийти, якщо елемент перемальовано
+    (dragging && idle < 8000) ||
     idle < INTERACTION_TAIL_MS
   );
 }
@@ -493,7 +542,7 @@ function scheduleAfterInteraction() {
     if (isUserInteracting()) {
       scheduleAfterInteraction();
     } else {
-      handleViewportResize(); // перевіряємо відкладену зміну розміру
+      handleViewportResize();
     }
   }, INTERACTION_TAIL_MS + 100);
 }
@@ -516,8 +565,6 @@ function onPointerUp() {
   scheduleAfterInteraction();
 }
 
-// pointercancel приходить і при старті нативного drag-and-drop, і при системному жесті,
-// тому тут хвіст взаємодії не подовжуємо
 function onPointerCancel() {
   pointerDown = false;
 }
@@ -552,7 +599,6 @@ const interactionListeners = [
 ];
 
 function handleWindowBlur() {
-  // Перетягування на мобільних може давати blur — це не вихід з тесту
   if (isMobileDevice.value && isUserInteracting()) {
     windowFocused = true;
     clearBlurCheck();
@@ -590,6 +636,7 @@ function handleWindowFocus() {
   clearBlurCheck();
   if (!document.hidden && (!showFullscreenBtn.value || getFullscreenElement())) {
     hideWarning();
+    updateHeaderViewportPosition();
   }
 }
 
@@ -753,6 +800,7 @@ async function loadQuestion() {
   total.value = Number(data.total ?? 1);
   tabSwitches.value = Number(data.tabSwitches ?? 0);
   syncTimer(data.remainingSeconds);
+  updateHeaderViewportPosition();
 }
 
 async function startTest() {
@@ -781,6 +829,7 @@ async function startTest() {
     testTitle.value = data.title || 'Тест';
     screen.value = 'playing';
     captureViewport();
+    updateHeaderViewportPosition();
     wasFullscreenDuringPlay = Boolean(getFullscreenElement());
     if (typeof data.remainingSeconds === 'number') {
       syncTimer(data.remainingSeconds);
@@ -844,6 +893,7 @@ async function resetToLogin() {
 
 onMounted(async () => {
   captureViewport();
+  updateHeaderViewportPosition();
   applyParamsFromUrl({ overwriteClassIfEmpty: true });
   window.addEventListener('hashchange', handleHashChange);
   window.addEventListener('keydown', handleKeyDown);
@@ -852,13 +902,17 @@ onMounted(async () => {
   window.addEventListener('pagehide', handlePageHide);
   window.addEventListener('freeze', handleFreeze);
   window.addEventListener('resize', handleViewportResize);
+  window.addEventListener('orientationchange', handleViewportResize);
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', updateHeaderViewportPosition);
+    window.visualViewport.addEventListener('scroll', updateHeaderViewportPosition);
+  }
+  document.addEventListener('focusout', handleInputBlurRestoreScroll);
   interactionListeners.forEach(([name, handler]) =>
     document.addEventListener(name, handler, { capture: true, passive: true })
   );
-  // Не даємо pull-to-refresh перезавантажити сторінку під час перетягування
   document.documentElement.style.overscrollBehaviorY = 'contain';
   document.body.style.overscrollBehaviorY = 'contain';
-  window.addEventListener('orientationchange', handleViewportResize);
   document.addEventListener('fullscreenchange', handleFullscreenChange);
   document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
   document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -871,6 +925,7 @@ onMounted(async () => {
       if (data.testTitle) testTitle.value = data.testTitle;
       screen.value = 'playing';
       captureViewport();
+      updateHeaderViewportPosition();
       wasFullscreenDuringPlay = Boolean(getFullscreenElement());
       question.value = data.question;
       step.value = Number(data.step ?? 1);
@@ -884,6 +939,10 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   clearTimeout(resizeTimeout);
   clearTimeout(afterInteractionTimeout);
+  if (vvScrollRaf) {
+    cancelAnimationFrame(vvScrollRaf);
+    vvScrollRaf = null;
+  }
   stopTimer();
   hideWarning();
   window.removeEventListener('hashchange', handleHashChange);
@@ -893,12 +952,17 @@ onBeforeUnmount(() => {
   window.removeEventListener('pagehide', handlePageHide);
   window.removeEventListener('freeze', handleFreeze);
   window.removeEventListener('resize', handleViewportResize);
+  window.removeEventListener('orientationchange', handleViewportResize);
+  if (window.visualViewport) {
+    window.visualViewport.removeEventListener('resize', updateHeaderViewportPosition);
+    window.visualViewport.removeEventListener('scroll', updateHeaderViewportPosition);
+  }
+  document.removeEventListener('focusout', handleInputBlurRestoreScroll);
   interactionListeners.forEach(([name, handler]) =>
     document.removeEventListener(name, handler, { capture: true })
   );
   document.documentElement.style.overscrollBehaviorY = '';
   document.body.style.overscrollBehaviorY = '';
-  window.removeEventListener('orientationchange', handleViewportResize);
   document.removeEventListener('fullscreenchange', handleFullscreenChange);
   document.removeEventListener('webkitfullscreenchange', handleFullscreenChange);
   document.removeEventListener('visibilitychange', handleVisibilityChange);
@@ -981,20 +1045,22 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <div class="student-test-header">
-      <div class="student-test-header-left">
-        <div
-          v-if="remainingSeconds !== null"
-          class="student-timer"
-          :class="{ 'student-timer--warning': remainingSeconds <= 60 }"
-        >
-          <span aria-hidden="true">⏱</span>
-          <span>{{ formattedTime }}</span>
+    <div class="student-test-header" :style="headerFixedStyle">
+      <div class="student-test-header-inner">
+        <div class="student-test-header-left">
+          <div
+            v-if="remainingSeconds !== null"
+            class="student-timer"
+            :class="{ 'student-timer--warning': remainingSeconds <= 60 }"
+          >
+            <span aria-hidden="true">⏱</span>
+            <span>{{ formattedTime }}</span>
+          </div>
         </div>
-      </div>
 
-      <div v-if="testTitle">
-        <span class="student-test-title">{{ testTitle }}</span>
+        <div v-if="testTitle">
+          <span class="student-test-title">{{ testTitle }}</span>
+        </div>
       </div>
     </div>
 
